@@ -65,8 +65,7 @@ class UniformNegativeSamplingTransform(torch.nn.Module):
             sample_distribution = torch.ones(cardinality)
         self.register_buffer("sample_distribution", sample_distribution)
 
-    def forward(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        output_batch = dict(batch.items())
+    def get_negative_ids(self) -> torch.Tensor:
 
         negatives = torch.multinomial(
             self.sample_distribution,
@@ -74,11 +73,116 @@ class UniformNegativeSamplingTransform(torch.nn.Module):
             replacement=False,
             generator=self.generator,
         )
+        return negatives
+    
+    def forward(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        output_batch = dict(batch.items())
+
+        negatives = self.get_negative_ids()
 
         output_batch[self.out_feature_name] = negatives
         return output_batch
 
 
+class InBatchNegativeSamplingTransform(torch.nn.Module):
+    def __init__(
+        self,
+        item_id_feature_name:str, 
+        num_negative_samples: int,
+        cardinality: int,
+        *,
+        out_feature_name: str | None = "negative_labels",
+        generator: torch.Generator | None = None,
+    ) -> None:
+        """
+        :param cardinality: number of unique items in vocabulary (catalog).
+            The specified cardinality value must not take into account the padding value.
+        :param num_negative_samples: The size of negatives vector to generate.
+        :param out_feature_name: The name of result feature in batch.
+        :param sample_distribution: The weighs of indices in the vocabulary. If specified, must
+                match the ``cardinality``. Default: ``None``.
+        :param generator: Random number generator to be used for sampling
+                from the distribution. Default: ``None``.
+        """
+
+        super().__init__()
+
+        self.out_feature_name = out_feature_name
+        self.cardinality = cardinality
+        self.num_negative_samples = num_negative_samples
+        self.generator = generator
+        self.item_id_feature_name = item_id_feature_name
+
+    def get_negative_ids(self, batch):
+        positives = batch[self.item_id_feature_name].flatten().unique()
+        positives = positives[positives < self.cardinality]
+        sample_distributrion = torch.ones(positives.shape[0])
+        
+        negatives = positives[
+            torch.multinomial(
+                    sample_distributrion,
+                    num_samples=self.num_negative_samples,
+                    replacement=False,
+                    generator=torch.default_generator,
+            )
+        ]
+        return negatives
+    
+    def forward(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        output_batch = dict(batch.items())
+
+        negatives = self.get_negative_ids(batch)            
+        output_batch[self.out_feature_name] = negatives
+        return output_batch
+
+class MixedNegativeSamplingTransform(torch.nn.Module):
+    def __init__(
+        self,
+        item_feature_name: str,
+        cardinality: int,
+        num_negative_samples: int,
+        inbatch_fraction: float = .5,
+        *,
+        out_feature_name: str | None = "negative_labels",
+        generator: torch.Generator | None = None,
+    ) -> None:
+        
+        if num_negative_samples >= cardinality:
+            msg = (
+                "The `num_negative_samples` parameter has an incorrect value."
+                f"Got {num_negative_samples}, expected less than cardinality of items catalog ({cardinality})."
+            )
+            raise ValueError(msg)
+
+        super().__init__()
+        self.out_feature_name = out_feature_name
+        inbatch_num_negative_sampled = int(num_negative_samples * inbatch_fraction)
+        uniform_num_negative_sampled = num_negative_samples - inbatch_num_negative_sampled
+        self.UniformSamplingTransform = UniformNegativeSamplingTransform(
+            cardinality=cardinality,
+            num_negative_samples=uniform_num_negative_sampled,
+            generator=generator,
+            out_feature_name=out_feature_name
+        )
+        
+        self.InBatchSamplingTransform = InBatchNegativeSamplingTransform(
+            cardinality=cardinality,
+            item_id_feature_name=item_feature_name,
+            num_negative_samples=uniform_num_negative_sampled,
+            generator=generator,
+            out_feature_name=out_feature_name
+        )
+        
+    def forward(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        output_batch = dict(batch.items())
+        inbatch_negatives = self.InBatchSamplingTransform.get_negative_ids(batch)
+        uniform_negatives = self.UniformSamplingTransform.get_negative_ids()
+        
+        negatives = torch.concat([inbatch_negatives, uniform_negatives])
+        output_batch[self.out_feature_name] = torch.unique(negatives)
+
+        return output_batch
+    
 class MultiClassNegativeSamplingTransform(torch.nn.Module):
     """
     Transform for generating negatives using a fixed class-assignment matrix.

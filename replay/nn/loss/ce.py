@@ -240,14 +240,18 @@ class CESampled(SampledLossBase):
             positive_labels,
             self.negative_labels_ignore_index,
         )
+
+        if 'logQ_logits' in feature_tensors:
+            negative_logits = negative_logits - feature_tensors['logQ_logits']
+        
         # [masked_batch_size, 1 + num_negatives] - all logits
         logits = torch.cat((positive_logits, negative_logits), dim=-1)
+
         # [masked_batch_size] - positives are always at 0 position for all recommendation points
         target = torch.zeros(positive_logits.size(0), dtype=torch.long, device=logits.device)
         # [masked_batch_size] - loss for all recommendation points
         loss = self._loss(logits, target)
         return loss
-
 
 class CESampledWeighted(CESampled):
     """
